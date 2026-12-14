@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>VNPT — Tra cứu dữ liệu (Dynamic Filters)</title>
 <style>
   :root{
@@ -1463,14 +1466,96 @@ let PENDING_ONE_SELECT_FILTERS = new Set();
 
 let CONFIG_MODE = false;
 const LS_REPORTS_LIST_KEY = 'vnpt_cache_list_reports';
-const getLsDataKey = (id) => `vnpt_cache_data_${id}`;
+const LS_DATA_KEY_PREFIX = 'vnpt_cache_data_';
+const getLsDataKey = (id) => `${LS_DATA_KEY_PREFIX}${id}`;
 
 // ===== LOCALSTORAGE AN TOÀN (iOS Safari có thể lỗi ở chế độ duyệt ẩn / đầy bộ nhớ) =====
 const safeStorage = {
   get(key) { try { return window.localStorage.getItem(key); } catch (e) { return null; } },
   set(key, value) { try { window.localStorage.setItem(key, value); return true; } catch (e) { return false; } },
-  remove(key) { try { window.localStorage.removeItem(key); } catch (e) {} }
+  remove(key) { try { window.localStorage.removeItem(key); } catch (e) {} },
+  keys() {
+    try {
+      const result = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k !== null) result.push(k);
+      }
+      return result;
+    } catch (e) { return []; }
+  }
 };
+
+function getReportCacheSignature(report) {
+  if (!report) return { version: '', updatedAt: '', url: '' };
+  return {
+    version: String(report.version || ''),
+    updatedAt: String(report.updated_at || ''),
+    url: String(report.report_url || report.sheet_url || '').trim()
+  };
+}
+
+function isDataCacheValidForReport(cached, report) {
+  if (!cached || !Array.isArray(cached.sheets) || !report) return false;
+  // Cache phiên bản cũ chưa có chữ ký version -> coi là hết hạn để buộc tải lại trên iPhone
+  if (cached._cacheVersion === undefined || cached._cacheUpdatedAt === undefined || cached._cacheUrl === undefined) {
+    return false;
+  }
+  const sig = getReportCacheSignature(report);
+  return String(cached._cacheVersion) === sig.version &&
+         String(cached._cacheUpdatedAt) === sig.updatedAt &&
+         String(cached._cacheUrl) === sig.url;
+}
+
+function clearAllDataCaches(includeReportsList = false) {
+  const keys = safeStorage.keys();
+  keys.forEach((k) => {
+    if (k.indexOf(LS_DATA_KEY_PREFIX) === 0) {
+      safeStorage.remove(k);
+    }
+  });
+  if (includeReportsList) {
+    safeStorage.remove(LS_REPORTS_LIST_KEY);
+  }
+}
+
+function clearStaleDataCaches(remoteReports, localReports) {
+  const remoteMap = {};
+  (Array.isArray(remoteReports) ? remoteReports : []).forEach((r) => {
+    if (r && r.id != null) remoteMap[String(r.id)] = r;
+  });
+  const localMap = {};
+  (Array.isArray(localReports) ? localReports : []).forEach((r) => {
+    if (r && r.id != null) localMap[String(r.id)] = r;
+  });
+
+  // Xoá cache của mọi report đã bị xoá, bị đổi version/updated_at/URL, hoặc cache không khớp chữ ký
+  const keys = safeStorage.keys();
+  keys.forEach((k) => {
+    if (k.indexOf(LS_DATA_KEY_PREFIX) !== 0) return;
+    const id = k.slice(LS_DATA_KEY_PREFIX.length);
+    const remoteRep = remoteMap[id];
+    if (!remoteRep) {
+      safeStorage.remove(k);
+      return;
+    }
+    const localRep = localMap[id];
+    const remoteSig = getReportCacheSignature(remoteRep);
+    if (localRep) {
+      const localSig = getReportCacheSignature(localRep);
+      if (localSig.version !== remoteSig.version ||
+          localSig.updatedAt !== remoteSig.updatedAt ||
+          localSig.url !== remoteSig.url) {
+        safeStorage.remove(k);
+        return;
+      }
+    }
+    const cached = getLocalDataCache(id);
+    if (!isDataCacheValidForReport(cached, remoteRep)) {
+      safeStorage.remove(k);
+    }
+  });
+}
 
 function getLocalReportsCache() {
   try {
@@ -1493,9 +1578,26 @@ function getLocalDataCache(reportId) {
 }
 
 function setLocalDataCache(reportId, data) {
+  const key = getLsDataKey(reportId);
   try {
-    safeStorage.set(getLsDataKey(reportId), JSON.stringify(data));
-  } catch(e) {}
+    const serialized = JSON.stringify(data);
+    if (safeStorage.set(key, serialized)) return true;
+
+    // iOS Safari giới hạn ~5MB localStorage: dọn cache các nguồn khác rồi thử lưu lại
+    safeStorage.keys().forEach((k) => {
+      if (k.indexOf(LS_DATA_KEY_PREFIX) === 0 && k !== key) {
+        safeStorage.remove(k);
+      }
+    });
+    if (safeStorage.set(key, serialized)) return true;
+
+    // Nếu vẫn vượt dung lượng, xoá key cũ để tránh giữ lại dữ liệu lỗi thời
+    safeStorage.remove(key);
+    return false;
+  } catch(e) {
+    safeStorage.remove(key);
+    return false;
+  }
 }
 
 function parseReportHiddenConfig(report){
@@ -2424,12 +2526,46 @@ clearSearchBtn.addEventListener('click', function() {
 
 const refreshDataBtn = document.getElementById('refreshDataBtn');
 refreshDataBtn.addEventListener('click', async () => {
-  if (!currentReportId) return;
   refreshDataBtn.disabled = true;
   refreshDataBtn.classList.add('is-loading');
   try {
-    safeStorage.remove(getLsDataKey(currentReportId));
-    await selectReport(currentReportId, { silent: true, forceRemote: true, sheetName: CURRENT_SHEET_NAME });
+    const prevReportId = currentReportId;
+    const prevSheetName = CURRENT_SHEET_NAME;
+
+    // Xoá sạch toàn bộ cache dữ liệu & danh sách report (tránh giữ metadata/dữ liệu cũ trên iPhone)
+    clearAllDataCaches(true);
+    dataConfirmedLatestByReport = {};
+
+    // Tải lại danh sách report mới nhất từ máy chủ
+    const listJson = await gsFetch(CONFIG_SCRIPT_URL, 'listReports', HARDCODED_SECRET_KEY, {});
+    if (!listJson || listJson.status !== 'success' || !Array.isArray(listJson.reports)) {
+      throw new Error((listJson && listJson.message) || 'Không tải được danh sách nguồn dữ liệu.');
+    }
+    REPORTS = listJson.reports;
+    setLocalReportsCache(REPORTS);
+    renderReportsList();
+    renderSourceMenu();
+
+    if (!REPORTS.length) {
+      showEmptyState('Chưa có nguồn dữ liệu nào.');
+      showToast('Đã xoá cache thành công.');
+      return;
+    }
+
+    const targetId = prevReportId && REPORTS.some(r => String(r.id) === String(prevReportId))
+      ? prevReportId
+      : REPORTS[0].id;
+
+    await selectReport(targetId, {
+      silent: true,
+      forceRemote: true,
+      sheetName: String(targetId) === String(prevReportId) ? prevSheetName : undefined,
+      rethrow: true
+    });
+
+    dataConfirmedLatestByReport[String(targetId)] = Date.now();
+    lastSyncCheckAt = Date.now();
+    renderLastUpdated();
     showToast('Đã xoá cache và tải dữ liệu mới nhất thành công!');
   } catch (e) {
     showToast('Làm mới dữ liệu thất bại: ' + (e.message || e), true);
@@ -2751,12 +2887,15 @@ if(updatePopupBackdrop){
 async function gsFetch(scriptUrl, action, key, params, _attempt){
   params = params || {};
   const attempt = _attempt || 1;
+  const cacheBust = Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+  const requestUrl = scriptUrl + (scriptUrl.indexOf('?') === -1 ? '?_ts=' : '&_ts=') + encodeURIComponent(cacheBust);
 
   var body;
   try{
     body = new URLSearchParams();
     body.set('action', action);
     body.set('key', key);
+    body.set('_ts', cacheBust);
     Object.keys(params).forEach(function(k) {
       if(params[k] !== undefined && params[k] !== null) body.set(k, params[k]);
     });
@@ -2766,6 +2905,7 @@ async function gsFetch(scriptUrl, action, key, params, _attempt){
     var parts = [];
     parts.push(encodeURIComponent('action') + '=' + encodeURIComponent(action));
     parts.push(encodeURIComponent('key') + '=' + encodeURIComponent(key));
+    parts.push(encodeURIComponent('_ts') + '=' + encodeURIComponent(cacheBust));
     Object.keys(params).forEach(function(k){
       if(params[k] !== undefined && params[k] !== null) parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(params[k])));
     });
@@ -2802,13 +2942,13 @@ async function gsFetch(scriptUrl, action, key, params, _attempt){
       fetchOpts.headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' };
     }
 
-    iosLog('Fetching ' + action + ' (attempt ' + attempt + ') -> ' + scriptUrl.substring(0,60) + '...');
+    iosLog('Fetching ' + action + ' (attempt ' + attempt + ') -> ' + requestUrl.substring(0,60) + '...');
     var res;
     if(hasAbortController){
-      res = await fetch(scriptUrl, fetchOpts);
+      res = await fetch(requestUrl, fetchOpts);
     }else{
       // Fallback timeout bằng Promise.race cho iOS cũ
-      var fetchPromise = fetch(scriptUrl, fetchOpts);
+      var fetchPromise = fetch(requestUrl, fetchOpts);
       var timeoutPromise = new Promise(function(_, reject){
         setTimeout(function(){ reject(new DOMException('Timeout','AbortError')); }, GS_FETCH_TIMEOUT_MS);
       });
@@ -2937,7 +3077,12 @@ async function loadReportData(reportId, sheetName, forceRemote = false){
   let json = null;
 
   if (!forceRemote) {
-    json = getLocalDataCache(report.id);
+    const cached = getLocalDataCache(report.id);
+    if (isDataCacheValidForReport(cached, report)) {
+      json = cached;
+    } else if (cached) {
+      safeStorage.remove(getLsDataKey(report.id));
+    }
   }
 
   if (!json) {
@@ -2945,7 +3090,11 @@ async function loadReportData(reportId, sheetName, forceRemote = false){
     if(!json || json.status !== 'success') throw new Error((json && json.message) || 'Không tải được dữ liệu.');
     if(!Array.isArray(json.sheets)) throw new Error('Chưa trả về danh sách sheets.');
 
+    const sig = getReportCacheSignature(report);
     json._fetchedAt = Date.now();
+    json._cacheVersion = sig.version;
+    json._cacheUpdatedAt = sig.updatedAt;
+    json._cacheUrl = sig.url;
     setLocalDataCache(report.id, json);
   }
 
@@ -3112,6 +3261,7 @@ async function selectReport(reportId, opts){
       showEmptyState('Không tải được dữ liệu "' + report.name + '": ' + (err.message || err));
     }
     showToast(err.message || 'Không tải được report.', true);
+    if(opts.rethrow) throw err;
   }
 }
 
@@ -3207,11 +3357,13 @@ function renderReportsList(){
 
 async function refreshReportsList(skipDataReload = false){
   try{
+    const prevReports = getLocalReportsCache() || [];
     const json = await gsFetch(CONFIG_SCRIPT_URL, 'listReports', HARDCODED_SECRET_KEY, {});
     if(!json || json.status !== 'success') throw new Error((json && json.message) || 'Không tải được cấu hình report.');
     REPORTS = Array.isArray(json.reports) ? json.reports : [];
     if(!REPORTS.length) throw new Error('Cấu hình không có report nào.');
     
+    clearStaleDataCaches(REPORTS, prevReports);
     setLocalReportsCache(REPORTS);
 
     renderReportsList(); 
@@ -3269,7 +3421,8 @@ document.getElementById('submitReportBtn').addEventListener('click', async ()=>{
     editingReportId = null; reportNameInput.value = ''; reportUrlInput.value = '';
     submitReportBtn.textContent = '+ Thêm / Cập nhật nguồn dữ liệu';
     await refreshReportsList(true); 
-    if(!currentReportId || currentReportId === json.id) selectReport(json.id);
+    if (json && json.id) safeStorage.remove(getLsDataKey(json.id));
+    if(!currentReportId || String(currentReportId) === String(json.id)) selectReport(json.id, { forceRemote: true });
   } catch(err){
     reportsError.textContent = err.message || 'Lưu thất bại.'; reportsError.style.display = 'block';
   } finally {
@@ -4359,13 +4512,18 @@ class DynamicFilterGenerator {
 
 // ===== KIỂM TRA PHIÊN BẢN & ĐỒNG BỘ CẬP NHẬT =====
 let checkSyncRunning = false;
-async function checkAndSyncUpdates() {
+let lastSyncCheckAt = 0;
+const RESUME_SYNC_COOLDOWN_MS = 15 * 1000;
+
+async function checkAndSyncUpdates(opts) {
+  opts = opts || {};
   if (checkSyncRunning) return;
   checkSyncRunning = true;
   try {
     const json = await gsFetch(CONFIG_SCRIPT_URL, 'listReports', HARDCODED_SECRET_KEY, {});
     if (!json || json.status !== 'success' || !Array.isArray(json.reports)) return;
 
+    lastSyncCheckAt = Date.now();
     const remoteReports = json.reports;
     const localReports = getLocalReportsCache() || [];
 
@@ -4375,16 +4533,34 @@ async function checkAndSyncUpdates() {
     const currentRemoteReport = remoteReports.find(r => String(r.id) === String(currentReportId));
 
     let currentVersionChanged = false;
-    if (currentLocalReport && currentRemoteReport) {
-      if (String(currentLocalReport.version || '') !== String(currentRemoteReport.version || '') ||
-          String(currentLocalReport.updated_at || '') !== String(currentRemoteReport.updated_at || '')) {
+    if (currentRemoteReport) {
+      if (!currentLocalReport) {
+        currentVersionChanged = true;
+      } else {
+        const localSig = getReportCacheSignature(currentLocalReport);
+        const remoteSig = getReportCacheSignature(currentRemoteReport);
+        if (localSig.version !== remoteSig.version ||
+            localSig.updatedAt !== remoteSig.updatedAt ||
+            localSig.url !== remoteSig.url) {
+          currentVersionChanged = true;
+        }
+      }
+      // Kiểm tra thêm chữ ký ngay trong cache dữ liệu đang lưu (bắt trường hợp cache cũ trên iPhone)
+      const currentCachedData = getLocalDataCache(currentRemoteReport.id);
+      if (!currentCachedData || !isDataCacheValidForReport(currentCachedData, currentRemoteReport)) {
         currentVersionChanged = true;
       }
+    } else if (currentReportId && remoteReports.length > 0) {
+      currentVersionChanged = true;
     }
+
+    // Luôn dọn cache lỗi thời của TẤT CẢ các report (không chỉ report đang mở)
+    clearStaleDataCaches(remoteReports, localReports);
 
     const hasNewData = isListChanged || currentVersionChanged;
     if (hasNewData) {
-      const updateDateRaw = (currentRemoteReport && currentRemoteReport.updated_at) || '';
+      const targetReport = currentRemoteReport || remoteReports[0] || null;
+      const updateDateRaw = (targetReport && targetReport.updated_at) || '';
       const updateDateStr = formatUpdateDate(updateDateRaw);
       showUpdateFoundPopup(updateDateStr);
 
@@ -4393,9 +4569,14 @@ async function checkAndSyncUpdates() {
       renderReportsList();
       renderSourceMenu();
 
-      if (currentReportId) {
-        safeStorage.remove(getLsDataKey(currentReportId));
-        await selectReport(currentReportId, { silent: true, forceRemote: true });
+      if (targetReport) {
+        safeStorage.remove(getLsDataKey(targetReport.id));
+        await selectReport(targetReport.id, {
+          silent: true,
+          forceRemote: true,
+          sheetName: currentRemoteReport ? CURRENT_SHEET_NAME : undefined,
+          rethrow: true
+        });
       }
 
       showUpdateDonePopup();
@@ -4408,15 +4589,38 @@ async function checkAndSyncUpdates() {
 
     if (hasNewData) {
       setTimeout(() => showToast('✅ Đã cập nhật dữ liệu mới nhất (vừa xong).'), 3600);
-    } else {
+    } else if (!opts.silentNoChange) {
       showToast('✅ Dữ liệu đang là bản mới nhất.');
     }
   } catch (e) {
+    hideUpdatePopup();
     console.warn('Tự động kiểm tra phiên bản thất bại (có thể offline):', e);
   } finally {
     checkSyncRunning = false;
   }
 }
+
+// Tự động kiểm tra lại khi quay lại tab / khôi phục từ BFCache trên iPhone (iOS Safari)
+window.addEventListener('pageshow', (event) => {
+  if (event && event.persisted) {
+    iosLog('pageshow persisted (BFCache) -> checking updates');
+    checkAndSyncUpdates({ silentNoChange: true });
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    if (Date.now() - lastSyncCheckAt >= RESUME_SYNC_COOLDOWN_MS) {
+      iosLog('visibilitychange visible -> checking updates');
+      checkAndSyncUpdates({ silentNoChange: true });
+    }
+  }
+});
+
+window.addEventListener('online', () => {
+  iosLog('network online -> checking updates');
+  checkAndSyncUpdates({ silentNoChange: true });
+});
 
 // ===== KHỞI CHẠY ỨNG DỤNG =====
 (async function bootstrap(){
