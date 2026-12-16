@@ -1455,10 +1455,11 @@ let COLUMN_ORDER = [];
 let COLUMN_NUMBER_FORMAT = {};
 
 // ====================================================================
-// CẤU HÌNH BẢO LƯU DỮ LIỆU LOCALSTORAGE & AUTO UPDATE CHECK (DELAY 0S)
+// CẤU HÌNH BẢO LƯU DỮ LIỆU LOCALSTORAGE & TỰ ĐỘNG ĐỒNG BỘ GOOGLE SHEET
 // ====================================================================
 const CHECK_VERSION_DELAY_MS = 0;
-const CHECK_VERSION_INTERVAL_MS = 30 * 60 * 1000;
+const CHECK_VERSION_INTERVAL_MS = 5 * 60 * 1000;
+let lastDataSyncedAtByReport = {};
 let PENDING_HIDDEN_COLS = new Set();
 let PENDING_HIDDEN_FILTERS = new Set();
 let PENDING_GROUPED_FILTERS = {};
@@ -2563,6 +2564,7 @@ refreshDataBtn.addEventListener('click', async () => {
       rethrow: true
     });
 
+    IS_OFFLINE_CACHE_DATA = false;
     dataConfirmedLatestByReport[String(targetId)] = Date.now();
     lastSyncCheckAt = Date.now();
     renderLastUpdated();
@@ -3016,7 +3018,23 @@ function renderSourceMenu(){
   const selectedId = remembered && REPORTS.some(r => String(r.id) === String(remembered)) ? remembered : (REPORTS[0] ? REPORTS[0].id : '');
 
   if(selectedId) select.value = String(selectedId);
-  select.onchange = async function(){ await selectReport(select.value, {silent:false}); };
+  select.onchange = async function(){
+    const chosenId = select.value;
+    try {
+      await selectReport(chosenId, { silent: false, forceRemote: true, rethrow: true });
+      IS_OFFLINE_CACHE_DATA = false;
+      dataConfirmedLatestByReport[String(chosenId)] = Date.now();
+      renderLastUpdated();
+    } catch (err) {
+      const fallbackCache = getLocalDataCache(chosenId);
+      if (fallbackCache && Array.isArray(fallbackCache.sheets)) {
+        IS_OFFLINE_CACHE_DATA = true;
+        await selectReport(chosenId, { silent: true, forceRemote: false });
+        renderLastUpdated();
+        showToast('⚠️ Mất kết nối máy chủ — đang hiển thị dữ liệu lưu tạm của nguồn này.', true);
+      }
+    }
+  };
 }
 
 function renderSheetMenuForReport(report){
@@ -3067,7 +3085,7 @@ function loadSelectedSheet(report, sheetName){
 }
 
 // ===== TẢI DỮ LIỆU TỪ CACHE / MẠNG =====
-async function loadReportData(reportId, sheetName, forceRemote = false){
+async function loadReportData(reportId, sheetName, forceRemote = false, preloadedJson = null){
   const report = getReportById(reportId);
   if(!report) throw new Error('Không tìm thấy report đã chọn.');
 
@@ -3076,7 +3094,18 @@ async function loadReportData(reportId, sheetName, forceRemote = false){
 
   let json = null;
 
-  if (!forceRemote) {
+  if (preloadedJson && preloadedJson.status === 'success' && Array.isArray(preloadedJson.sheets)) {
+    json = preloadedJson;
+    const sig = getReportCacheSignature(report);
+    json._fetchedAt = Date.now();
+    json._cacheVersion = sig.version;
+    json._cacheUpdatedAt = sig.updatedAt;
+    json._cacheUrl = sig.url;
+    setLocalDataCache(report.id, json);
+    lastDataSyncedAtByReport[String(report.id)] = Date.now();
+  }
+
+  if (!json && !forceRemote) {
     const cached = getLocalDataCache(report.id);
     if (isDataCacheValidForReport(cached, report)) {
       json = cached;
@@ -3096,6 +3125,7 @@ async function loadReportData(reportId, sheetName, forceRemote = false){
     json._cacheUpdatedAt = sig.updatedAt;
     json._cacheUrl = sig.url;
     setLocalDataCache(report.id, json);
+    lastDataSyncedAtByReport[String(report.id)] = Date.now();
   }
 
   report.sheets = json.sheets;
@@ -3151,6 +3181,7 @@ function applyPackages(newPackages){
 
 // ===== THỜI GIAN CẬP NHẬT LẦN CUỐI CỦA DỮ LIỆU (LAST UPDATED) =====
 let dataConfirmedLatestByReport = {};
+let IS_OFFLINE_CACHE_DATA = false;
 function getCurrentDataLastUpdated(){
   let ts = null;
   const report = getReportById(currentReportId);
@@ -3196,7 +3227,13 @@ function renderLastUpdated(){
     return;
   }
   el.style.display = 'flex';
-  el.innerHTML = '🕒 Last updated: <span class="lu-time">' + escapeHtml(formatRelativeLastUpdated(ts)) + '</span>';
+  if (IS_OFFLINE_CACHE_DATA) {
+    el.style.color = '#b45309';
+    el.innerHTML = '⚠️ Dữ liệu lưu tạm (ngoại tuyến) · tải lúc: <span class="lu-time">' + escapeHtml(formatRelativeLastUpdated(ts)) + '</span>';
+  } else {
+    el.style.color = '';
+    el.innerHTML = '🕒 Last updated: <span class="lu-time">' + escapeHtml(formatRelativeLastUpdated(ts)) + '</span>';
+  }
 }
 
 setInterval(renderLastUpdated, 10000);
@@ -3251,7 +3288,7 @@ async function selectReport(reportId, opts){
   if(!opts.silent) showEmptyState('Đang tải "' + report.name + '"...');
 
   try{
-    const packages = await loadReportData(report.id, opts.sheetName, opts.forceRemote);
+    const packages = await loadReportData(report.id, opts.sheetName, opts.forceRemote, opts.preloadedJson || null);
     applyPackages(packages);
     if(!opts.silent) showToast('Đã tải "' + report.name + ' → ' + (CURRENT_SHEET_NAME || 'Sheet') + '" (' + packages.length + ' dòng).');
   }catch(err){
@@ -3372,7 +3409,8 @@ async function refreshReportsList(skipDataReload = false){
     if (!skipDataReload) {
       const remembered = safeStorage.get(LAST_REPORT_KEY);
       const defaultId = remembered && REPORTS.some(r => String(r.id) === String(remembered)) ? remembered : REPORTS[0].id;
-      await selectReport(defaultId, {silent:true});
+      await selectReport(defaultId, { silent: true, forceRemote: true });
+      IS_OFFLINE_CACHE_DATA = false;
     }
   }catch(err){
     showEmptyState('Không tải được cấu hình report: ' + (err.message || err));
@@ -4510,14 +4548,14 @@ class DynamicFilterGenerator {
   window.updateFloatingHScroll = updateBar;
 })();
 
-// ===== KIỂM TRA PHIÊN BẢN & ĐỒNG BỘ CẬP NHẬT =====
+// ===== TỰ ĐỘNG ĐỒNG BỘ DỮ LIỆU TRỰC TIẾP TỪ GOOGLE SHEET =====
 let checkSyncRunning = false;
 let lastSyncCheckAt = 0;
 const RESUME_SYNC_COOLDOWN_MS = 15 * 1000;
 
 async function checkAndSyncUpdates(opts) {
   opts = opts || {};
-  if (checkSyncRunning) return;
+  if (checkSyncRunning || CONFIG_MODE) return;
   checkSyncRunning = true;
   try {
     const json = await gsFetch(CONFIG_SCRIPT_URL, 'listReports', HARDCODED_SECRET_KEY, {});
@@ -4531,36 +4569,61 @@ async function checkAndSyncUpdates(opts) {
 
     const currentLocalReport = localReports.find(r => String(r.id) === String(currentReportId));
     const currentRemoteReport = remoteReports.find(r => String(r.id) === String(currentReportId));
+    const targetReport = currentRemoteReport || remoteReports[0] || null;
 
-    let currentVersionChanged = false;
+    let currentMetaChanged = false;
     if (currentRemoteReport) {
       if (!currentLocalReport) {
-        currentVersionChanged = true;
+        currentMetaChanged = true;
       } else {
         const localSig = getReportCacheSignature(currentLocalReport);
         const remoteSig = getReportCacheSignature(currentRemoteReport);
         if (localSig.version !== remoteSig.version ||
             localSig.updatedAt !== remoteSig.updatedAt ||
             localSig.url !== remoteSig.url) {
-          currentVersionChanged = true;
+          currentMetaChanged = true;
         }
       }
-      // Kiểm tra thêm chữ ký ngay trong cache dữ liệu đang lưu (bắt trường hợp cache cũ trên iPhone)
       const currentCachedData = getLocalDataCache(currentRemoteReport.id);
       if (!currentCachedData || !isDataCacheValidForReport(currentCachedData, currentRemoteReport)) {
-        currentVersionChanged = true;
+        currentMetaChanged = true;
       }
     } else if (currentReportId && remoteReports.length > 0) {
-      currentVersionChanged = true;
+      currentMetaChanged = true;
     }
 
     // Luôn dọn cache lỗi thời của TẤT CẢ các report (không chỉ report đang mở)
     clearStaleDataCaches(remoteReports, localReports);
 
-    const hasNewData = isListChanged || currentVersionChanged;
+    // Luôn tải kiểm tra trực tiếp dữ liệu từ Google Sheet hiện tại (không cần bấm Update trong Admin)
+    let remoteData = null;
+    let isSheetContentChanged = false;
+    if (targetReport) {
+      const targetUrl = String(targetReport.report_url || targetReport.sheet_url || '').trim();
+      if (targetUrl) {
+        remoteData = await dataFetch(targetUrl);
+        if (!remoteData || remoteData.status !== 'success' || !Array.isArray(remoteData.sheets)) {
+          remoteData = null;
+        } else {
+          const inMemoryReport = getReportById(targetReport.id);
+          const cachedData = getLocalDataCache(targetReport.id);
+          const prevSheets = (inMemoryReport && Array.isArray(inMemoryReport.sheets) && inMemoryReport.sheets.length)
+            ? inMemoryReport.sheets
+            : (cachedData && Array.isArray(cachedData.sheets) ? cachedData.sheets : null);
+
+          if (!prevSheets || JSON.stringify(remoteData.sheets) !== JSON.stringify(prevSheets)) {
+            isSheetContentChanged = true;
+          }
+          lastDataSyncedAtByReport[String(targetReport.id)] = Date.now();
+        }
+      }
+    }
+
+    const hasNewData = isListChanged || currentMetaChanged || isSheetContentChanged;
     if (hasNewData) {
-      const targetReport = currentRemoteReport || remoteReports[0] || null;
-      const updateDateRaw = (targetReport && targetReport.updated_at) || '';
+      const updateDateRaw = isSheetContentChanged
+        ? new Date()
+        : ((targetReport && targetReport.updated_at) || new Date());
       const updateDateStr = formatUpdateDate(updateDateRaw);
       showUpdateFoundPopup(updateDateStr);
 
@@ -4574,27 +4637,37 @@ async function checkAndSyncUpdates(opts) {
         await selectReport(targetReport.id, {
           silent: true,
           forceRemote: true,
+          preloadedJson: remoteData,
           sheetName: currentRemoteReport ? CURRENT_SHEET_NAME : undefined,
           rethrow: true
         });
       }
 
       showUpdateDonePopup();
+    } else if (targetReport && remoteData) {
+      // Dữ liệu không đổi -> chỉ làm mới dấu thời gian kiểm tra mà không reset bộ lọc người dùng
+      const sig = getReportCacheSignature(targetReport);
+      remoteData._fetchedAt = Date.now();
+      remoteData._cacheVersion = sig.version;
+      remoteData._cacheUpdatedAt = sig.updatedAt;
+      remoteData._cacheUrl = sig.url;
+      setLocalDataCache(targetReport.id, remoteData);
     }
 
     if (currentReportId) {
+      IS_OFFLINE_CACHE_DATA = false;
       dataConfirmedLatestByReport[String(currentReportId)] = Date.now();
     }
     renderLastUpdated();
 
     if (hasNewData) {
-      setTimeout(() => showToast('✅ Đã cập nhật dữ liệu mới nhất (vừa xong).'), 3600);
+      setTimeout(() => showToast('✅ Đã tự động cập nhật dữ liệu mới nhất từ Google Sheet.'), 3600);
     } else if (!opts.silentNoChange) {
       showToast('✅ Dữ liệu đang là bản mới nhất.');
     }
   } catch (e) {
     hideUpdatePopup();
-    console.warn('Tự động kiểm tra phiên bản thất bại (có thể offline):', e);
+    console.warn('Tự động đồng bộ dữ liệu thất bại (có thể offline):', e);
   } finally {
     checkSyncRunning = false;
   }
@@ -4622,50 +4695,78 @@ window.addEventListener('online', () => {
   checkAndSyncUpdates({ silentNoChange: true });
 });
 
-// ===== KHỞI CHẠY ỨNG DỤNG =====
+// ===== KHỞI CHẠY ỨNG DỤNG (NETWORK-FIRST: LUÔN TẢI DỮ LIỆU MỚI NHẤT TỪ GOOGLE SHEET) =====
 (async function bootstrap(){
   setupInfiniteScroll();
-  let loadedFromCache = false;
+  showEmptyState('Đang tải dữ liệu giá mới nhất từ Google Sheet...');
 
-  const cachedReports = getLocalReportsCache();
-  if (cachedReports && cachedReports.length > 0) {
-    REPORTS = cachedReports;
+  let loadedFromNetwork = false;
+  try {
+    const prevReports = getLocalReportsCache() || [];
+    const listJson = await gsFetch(CONFIG_SCRIPT_URL, 'listReports', HARDCODED_SECRET_KEY, {});
+    if (!listJson || listJson.status !== 'success' || !Array.isArray(listJson.reports)) {
+      throw new Error((listJson && listJson.message) || 'Không tải được danh sách nguồn dữ liệu.');
+    }
+
+    REPORTS = listJson.reports;
+    clearStaleDataCaches(REPORTS, prevReports);
+    setLocalReportsCache(REPORTS);
     renderReportsList();
     renderSourceMenu();
+
+    if (!REPORTS.length) {
+      showEmptyState('Chưa có nguồn dữ liệu nào. Bấm "Quản lý nguồn dữ liệu" ở góc trên để thêm một Google Sheet.');
+      return;
+    }
 
     const remembered = safeStorage.get(LAST_REPORT_KEY);
     const defaultId = remembered && REPORTS.some(r => String(r.id) === String(remembered)) ? remembered : REPORTS[0].id;
 
-    try {
-      await selectReport(defaultId, { silent: true });
-      loadedFromCache = true;
-    } catch (e) {
-      loadedFromCache = false;
-    }
+    await selectReport(defaultId, { silent: true, forceRemote: true, rethrow: true });
+    IS_OFFLINE_CACHE_DATA = false;
+    lastSyncCheckAt = Date.now();
+    dataConfirmedLatestByReport[String(defaultId)] = Date.now();
+    renderLastUpdated();
+    loadedFromNetwork = true;
+  } catch (err) {
+    console.warn('Tải dữ liệu trực tiếp thất bại, thử dự phòng cache ngoại tuyến:', err);
   }
 
-  if (!loadedFromCache) {
-    showEmptyState('Đang tải danh sách nguồn dữ liệu...');
-    try {
-      await refreshReportsList();
-    } catch (err) {
-      showEmptyState('Không tải được cấu hình report. Mở Console (F12) để xem lỗi chi tiết.');
-      showToast('Không tải được danh sách nguồn dữ liệu.', true);
+  // Chỉ dùng cache lưu tạm khi mất mạng / lỗi kết nối máy chủ (kèm cảnh báo rõ ràng)
+  if (!loadedFromNetwork) {
+    const cachedReports = getLocalReportsCache();
+    let fallbackLoaded = false;
+    if (cachedReports && cachedReports.length > 0) {
+      REPORTS = cachedReports;
+      renderReportsList();
+      renderSourceMenu();
+
+      const remembered = safeStorage.get(LAST_REPORT_KEY);
+      const defaultId = remembered && REPORTS.some(r => String(r.id) === String(remembered)) ? remembered : REPORTS[0].id;
+
+      try {
+        const cachedData = getLocalDataCache(defaultId);
+        if (cachedData && Array.isArray(cachedData.sheets)) {
+          await selectReport(defaultId, { silent: true, forceRemote: false, rethrow: true });
+          IS_OFFLINE_CACHE_DATA = true;
+          renderLastUpdated();
+          showToast('⚠️ Không kết nối được máy chủ — đang hiển thị dữ liệu lưu tạm gần nhất.', true);
+          fallbackLoaded = true;
+        }
+      } catch (e) {
+        fallbackLoaded = false;
+      }
+    }
+
+    if (!fallbackLoaded) {
+      showEmptyState('Không tải được dữ liệu mới nhất. Vui lòng kiểm tra kết nối mạng và bấm làm mới (⟳).');
+      showToast('Không kết nối được máy chủ dữ liệu.', true);
       return;
     }
   }
 
-  if(!REPORTS.length){ 
-    showEmptyState('Chưa có nguồn dữ liệu nào. Bấm "Quản lý nguồn dữ liệu" ở góc trên để thêm một Google Sheet.'); 
-    return; 
-  }
-
-  setTimeout(() => {
-    checkAndSyncUpdates();
-  }, CHECK_VERSION_DELAY_MS);
-
   setInterval(() => {
-    checkAndSyncUpdates();
+    checkAndSyncUpdates({ silentNoChange: true });
     renderLastUpdated();
   }, CHECK_VERSION_INTERVAL_MS);
 })();
